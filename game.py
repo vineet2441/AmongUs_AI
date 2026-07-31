@@ -1,4 +1,6 @@
 import random
+import json
+
 from time import sleep
 import pygame as pg
 import sys
@@ -35,6 +37,19 @@ class Game:
         self.gamefuctions = GameFunctions(self)
         pg.display.set_caption(TITLE)
         self.clock = pg.time.Clock()
+        # Load Suspicion Model
+        try:
+            with open("suspicion_model.json", "r") as f:
+                model_data = json.load(f)
+            self.model_w1 = model_data["w1"]
+            self.model_b1 = model_data["b1"]
+            self.model_w2 = model_data["w2"]
+            self.model_b2 = model_data["b2"]
+            print("Suspicion model loaded successfully!")
+        except Exception as e:
+            print("Failed to load suspicion model, using fallback heuristic:", e)
+            self.model_w1 = None
+
         # pg.key.set_repeat(100, 100)
         self.missions_done = 0  # Access this variable, increment everytime a mission is completed
         # root directory is game_folder
@@ -145,6 +160,22 @@ class Game:
         self.kill_victim_anim = False
         self.kill_victim_anim_index = -1
         self.emergency_meeting_index = 0
+        self.meeting_chat_history = []
+        self.chat_input_text = ""
+        self.chat_player_msg_ids = {}
+        self.chat_active = True
+
+        # Tracker structures
+        self.tracker_player_rooms = {}
+        self.tracker_room_history = {}
+        self.tracker_task_timers = {}
+        self.tracker_task_completions = {}
+        self.tracker_faked_tasks = {}
+        self.tracker_lies = {}
+        self.tracker_task_deviations = {}
+        self.tracker_corpse_proximity = {}
+
+
         self.emerg_vote_red_checkbox_tick_status = False
         self.emerg_vote_blue_checkbox_tick_status = False
         self.emerg_vote_green_checkbox_tick_status = False
@@ -906,10 +937,257 @@ class Game:
 
     # CHAT
     def display_chat(self):
+        # Draw background image
         if self.player.alive_status:
             self.screen.blit(self.chat_img, (WIDTH / 3, HEIGHT / 7))
         else:
             self.screen.blit(self.chat_img_dead, (WIDTH / 3, HEIGHT / 7))
+
+        # Overlay card for the chat interface
+        overlay = pg.Surface((700, 480), pg.SRCALPHA)
+        overlay.fill((20, 20, 25, 230)) # Semi-transparent dark background
+        pg.draw.rect(overlay, (200, 200, 200), (0, 0, 700, 480), 3, border_radius=10) # border
+
+        # Title
+        font_title = pg.font.Font(FONT, 22)
+        title_text = font_title.render("CREWMATE DISCUSSIONS", True, (255, 215, 0))
+        overlay.blit(title_text, (350 - title_text.get_width() // 2, 20))
+
+        # Render message history
+        font_msg = pg.font.SysFont("Arial", 18)
+        font_msg_bold = pg.font.SysFont("Arial", 18, bold=True)
+
+        chat_y = 60
+        display_messages = self.meeting_chat_history[-8:]
+        for sender_color, msg_text in display_messages:
+            color_map = {
+                "Red": (255, 50, 50),
+                "Blue": (50, 100, 255),
+                "Green": (50, 255, 50),
+                "Yellow": (255, 255, 50),
+                "Orange": (255, 150, 50),
+                "Black": (150, 150, 150),
+                "Pink": (255, 105, 180),
+                "Purple": (128, 0, 128),
+                "Brown": (165, 42, 42),
+                "White": (240, 240, 240)
+            }
+            c_rgb = color_map.get(sender_color, (255, 255, 255))
+
+            # Draw sender name badge
+            pg.draw.rect(overlay, c_rgb, (30, chat_y, 80, 28), border_radius=5)
+            badge_text = font_msg_bold.render(sender_color, True, (0, 0, 0) if sender_color in ["Yellow", "White", "Green"] else (255, 255, 255))
+            overlay.blit(badge_text, (30 + 40 - badge_text.get_width() // 2, chat_y + 14 - badge_text.get_height() // 2))
+
+            # Draw message content
+            msg_rendered = font_msg.render(msg_text, True, (240, 240, 240))
+            overlay.blit(msg_rendered, (125, chat_y + 14 - msg_rendered.get_height() // 2))
+            chat_y += 42
+
+        # Input textbox
+        pg.draw.rect(overlay, (40, 40, 50), (30, 410, 640, 45), border_radius=5)
+        pg.draw.rect(overlay, (100, 100, 120), (30, 410, 640, 45), 1, border_radius=5)
+
+        # Prompt text
+        prompt = "Type claim: "
+        prompt_rendered = font_msg_bold.render(prompt, True, (170, 170, 200))
+        overlay.blit(prompt_rendered, (45, 432 - prompt_rendered.get_height() // 2))
+
+        # Typed buffer text
+        input_text_str = self.chat_input_text
+        if pg.time.get_ticks() % 1000 < 500:
+            input_text_str += "|"
+        input_rendered = font_msg.render(input_text_str, True, (255, 255, 255))
+        overlay.blit(input_rendered, (45 + prompt_rendered.get_width(), 432 - input_rendered.get_height() // 2))
+
+        # Blit whole overlay to screen
+        self.screen.blit(overlay, ((WIDTH - 700) // 2, (HEIGHT - 480) // 2))
+
+    def run_player_tracker(self):
+        # Helper to determine room from vector coordinate
+        def get_room_from_pos(pos):
+            rooms = {
+                "Cafeteria": (pg.Vector2(3277, 658), 750),
+                "Medbay": (pg.Vector2(2338, 1147), 450),
+                "Security": (pg.Vector2(1806, 1279), 350),
+                "Reactor": (pg.Vector2(880, 1474), 450),
+                "Upper Engine": (pg.Vector2(1360, 699), 400),
+                "Lower Engine": (pg.Vector2(1360, 2180), 400),
+                "Electrical": (pg.Vector2(2425, 1950), 570),
+                "Storage": (pg.Vector2(3100, 2180), 580),
+                "Admin": (pg.Vector2(3817, 1806), 400),
+                "Communications": (pg.Vector2(4500, 2400), 370),
+                "O2": (pg.Vector2(4500, 1000), 250),
+                "Navigation": (pg.Vector2(5610, 1290), 300),
+                "Weapons": (pg.Vector2(4513, 450), 400),
+                "Shields": (pg.Vector2(4700, 1900), 400)
+            }
+            for name, (center, radius) in rooms.items():
+                if pos.distance_to(center) <= radius:
+                    return name
+            return "Hallway"
+
+        tasks_coords = {
+            "Weapons (Asteroids)": pg.Vector2(4513, 450),
+            "Lower Engine Output": pg.Vector2(1127, 2318),
+            "Upper Engine Align": pg.Vector2(1117, 837),
+            "Navigation (Stabilize)": pg.Vector2(5610, 1290),
+            "Electrical (Generator)": pg.Vector2(2472, 1721),
+            "Admin Swipe": pg.Vector2(3817, 1806),
+            "Cafeteria (Garbage)": pg.Vector2(3940, 321),
+            "Cafeteria (Wifi)": pg.Vector2(3700, 1554),
+            "Storage (Wires)": pg.Vector2(3166, 1846),
+            "Reactor (Divert Power)": pg.Vector2(1031, 1216),
+            "Storage (Gas Can)": pg.Vector2(3056, 2443),
+            "Lower Engine Fuel": pg.Vector2(1226, 2300)
+        }
+
+        now_ms = pg.time.get_ticks()
+
+        for pid, player_obj in list(self.Players.items()):
+            # Initialize tracker state
+            if pid not in self.tracker_player_rooms:
+                self.tracker_player_rooms[pid] = "Hallway"
+                self.tracker_room_history[pid] = []
+                self.tracker_task_timers[pid] = {}
+                self.tracker_task_completions[pid] = player_obj.tasks_completed
+                self.tracker_faked_tasks[pid] = 0
+                self.tracker_lies[pid] = 0
+                self.tracker_task_deviations[pid] = []
+                self.tracker_corpse_proximity[pid] = 0.0
+
+            # Get current room
+            p_pos = pg.Vector2(player_obj.pos.x, player_obj.pos.y)
+            room = get_room_from_pos(p_pos)
+            old_room = self.tracker_player_rooms[pid]
+
+            if room != old_room:
+                self.tracker_player_rooms[pid] = room
+                self.tracker_room_history[pid].append((room, now_ms))
+                if len(self.tracker_room_history[pid]) > 50:
+                    self.tracker_room_history[pid].pop(0)
+
+            # Check task proximity
+            current_task_zone = None
+            for tname, tpos in tasks_coords.items():
+                if p_pos.distance_to(tpos) <= 200:
+                    current_task_zone = tname
+                    break
+
+            if current_task_zone:
+                if current_task_zone not in self.tracker_task_timers[pid]:
+                    self.tracker_task_timers[pid][current_task_zone] = now_ms
+            else:
+                for tname, start_time in list(self.tracker_task_timers[pid].items()):
+                    elapsed = (now_ms - start_time) / 1000.0
+                    if elapsed > 1.0:
+                        dev = abs(elapsed - 6.5)
+                        self.tracker_task_deviations[pid].append(dev)
+                        if len(self.tracker_task_deviations[pid]) > 10:
+                            self.tracker_task_deviations[pid].pop(0)
+                    del self.tracker_task_timers[pid][tname]
+
+            # Detect faked tasks (task count increment without being near a task)
+            if player_obj.tasks_completed > self.tracker_task_completions[pid]:
+                diff = player_obj.tasks_completed - self.tracker_task_completions[pid]
+                self.tracker_task_completions[pid] = player_obj.tasks_completed
+
+                was_near_task = False
+                if current_task_zone:
+                    was_near_task = True
+                else:
+                    for tname, start_time in self.tracker_task_timers[pid].items():
+                        if (now_ms - start_time) < 4000:
+                            was_near_task = True
+                            break
+
+                if not was_near_task:
+                    self.tracker_faked_tasks[pid] += diff
+
+            # Corpse proximity tracking
+            for other_pid, other_obj in self.Players.items():
+                if not other_obj.alive_status and other_obj.pos_corpse.x != 0:
+                    dist = p_pos.distance_to(other_obj.pos_corpse)
+                    if dist < 250:
+                        prox = 1.0 - (dist / 250.0)
+                        self.tracker_corpse_proximity[pid] = max(self.tracker_corpse_proximity[pid], prox)
+
+    def parse_chat_claim(self, sender_color, message_text):
+        rooms_list = ["Cafeteria", "Medbay", "Security", "Reactor", "Upper Engine", "Lower Engine", "Electrical", "Storage", "Admin", "Communications", "O2", "Navigation", "Weapons", "Shields"]
+        msg_lower = message_text.lower()
+        
+        sender_pid = None
+        for pid, player_obj in self.Players.items():
+            if player_obj.player_colour == sender_color:
+                sender_pid = pid
+                break
+                
+        if sender_pid is None:
+            return
+
+        claimed_room = None
+        for r in rooms_list:
+            if f"was in {r.lower()}" in msg_lower or f"i was in {r.lower()}" in msg_lower or f"i in {r.lower()}" in msg_lower or f"in {r.lower()}" in msg_lower:
+                claimed_room = r
+                break
+                
+        if claimed_room:
+            now_ms = pg.time.get_ticks()
+            was_there = False
+            
+            for room, entry_time in self.tracker_room_history.get(sender_pid, []):
+                if room.lower() == claimed_room.lower() and (now_ms - entry_time) < 25000:
+                    was_there = True
+                    break
+                    
+            if self.tracker_player_rooms.get(sender_pid, "").lower() == claimed_room.lower():
+                was_there = True
+                
+            if not was_there:
+                self.tracker_lies[sender_pid] += 1
+
+    def calculate_suspicion(self, pid):
+        # f1: task_deviation
+        devs = self.tracker_task_deviations.get(pid, [])
+        task_deviation = sum(devs) / len(devs) if devs else 0.0
+
+        # f2: faked_tasks
+        faked_tasks = float(self.tracker_faked_tasks.get(pid, 0))
+
+        # f3: lies
+        lies = float(self.tracker_lies.get(pid, 0))
+
+        # f4: corpse_proximity
+        corpse_proximity = self.tracker_corpse_proximity.get(pid, 0.0)
+
+        features = [task_deviation, faked_tasks, lies, corpse_proximity]
+
+        # Feed forward pass on the trained Neural Network parameters
+        if hasattr(self, 'model_w1') and self.model_w1 is not None:
+            try:
+                # Hidden layer (8 neurons)
+                h_outputs = []
+                for j in range(8):
+                    val = self.model_b1[j]
+                    for i in range(4):
+                        val += features[i] * self.model_w1[i][j]
+                    h_outputs.append(max(0.0, val)) # ReLU
+
+                # Output layer
+                o_input = self.model_b2[0]
+                for j in range(8):
+                    o_input += h_outputs[j] * self.model_w2[j][0]
+
+                # Sigmoid activation
+                o_input = max(-20.0, min(20.0, o_input))
+                prob = 1.0 / (1.0 + math.exp(-o_input))
+                return prob
+            except Exception:
+                pass
+
+        # Fallback mathematical heuristic
+        score = (min(5.0, task_deviation) / 5.0) * 0.2 + min(1.0, faked_tasks) * 0.3 + min(1.0, lies) * 0.3 + corpse_proximity * 0.2
+        return min(1.0, max(0.0, score))
 
     def display_vote(self):
         if self.player.alive_status == True:
@@ -929,8 +1207,38 @@ class Game:
                 self.display_vote_tick(WIDTH / 1.5 - 29, 276)
             if self.emerg_vote_blue_checkbox_tick_status:
                 self.display_vote_tick(WIDTH / 2 - 94, 329)
+
+            # Draw Suspicion HUD overlay next to cards
+            font_sus = pg.font.SysFont("Arial", 16, bold=True)
+            sus_positions = {
+                "Red": (WIDTH / 2 - 185, 232),
+                "Orange": (WIDTH / 1.5 - 120, 232),
+                "Green": (WIDTH / 2 - 185, 285),
+                "Yellow": (WIDTH / 1.5 - 120, 285),
+                "Blue": (WIDTH / 2 - 185, 338)
+            }
+            for color, (x, y) in sus_positions.items():
+                p_obj = None
+                for pid, player_obj in self.Players.items():
+                    if player_obj.player_colour == color:
+                        p_obj = player_obj
+                        break
+                
+                if p_obj:
+                    sus_prob = self.calculate_suspicion(p_obj.player_id)
+                    sus_percent = int(sus_prob * 100)
+                    if sus_percent < 30:
+                        text_color = (100, 255, 100)
+                    elif sus_percent < 70:
+                        text_color = (255, 165, 0)
+                    else:
+                        text_color = (255, 50, 50)
+                    
+                    sus_rendered = font_sus.render(f"SUS: {sus_percent}%", True, text_color)
+                    self.screen.blit(sus_rendered, (x, y))
         else:
             self.screen.blit(self.vote_img_dead, (WIDTH / 4 - 25, HEIGHT / 6))
+
 
     def display_vote_tick(self, x, y):
         self.screen.blit(self.vote_tick_img, (x, y))
@@ -1182,6 +1490,9 @@ class Game:
                             self.Players[p[0]].emergency_meeting_img_sync_report = p[20]
                             self.Players[p[0]].victim_id_report = p[21]
                             self.Players[p[0]].got_reported = p[22]
+                            self.Players[p[0]].latest_chat_msg = p[25]
+                            self.Players[p[0]].latest_chat_id = p[26]
+
 
                             if self.player.player_id == p[14] and self.player.alive_status == True:
                                 self.player.alive_status = False
@@ -1382,19 +1693,23 @@ class Game:
                       self.player.player_colour, self.player.tasks_completed, self.night_sync, self.night_reactor_sync,
                       self.player.victim_id, self.player.imposter, self.emergency_sync, self.player.voted,
                       self.player.got_votes, self.emergency_img_sync, self.emergency_img_sync_report,
-                      self.player.victim_id_report, self.player.got_reported, self.eject_sync, self.eject_img]
+                      self.player.victim_id_report, self.player.got_reported, self.eject_sync, self.eject_img,
+                      self.player.latest_chat_msg, self.player.latest_chat_id]
             elif self.player.alive_status == False and self.player.got_reported == False:
                 ge = ['position update', player_id, self.player.pos_corpse.x, self.player.pos_corpse.y,
                       self.player.alive_status, self.player.pos_corpse_img, self.player.pos_corpse_img_index, 0, 0, 0,
                       0, self.player.player_colour, self.player.tasks_completed, self.night_sync,
                       self.night_reactor_sync, 0, self.player.imposter, self.emergency_sync, None, 0, None,
-                      self.emergency_img_sync_report, 0, self.player.got_reported, self.eject_sync, self.eject_img]
+                      self.emergency_img_sync_report, 0, self.player.got_reported, self.eject_sync, self.eject_img,
+                      self.player.latest_chat_msg, self.player.latest_chat_id]
             elif self.player.alive_status == False and self.player.got_reported == True:
                 ge = ['position update', player_id, self.player.pos_corpse.x, self.player.pos_corpse.y,
                       self.player.alive_status, self.player.ghost_img, self.player.ghost_img_index, 0, 0, 0, 0,
                       self.player.player_colour, self.player.tasks_completed, self.night_sync, self.night_reactor_sync,
                       0, self.player.imposter, self.emergency_sync, None, 0, None, self.emergency_img_sync_report, 0,
-                      self.player.got_reported, self.eject_sync, self.eject_img]
+                      self.player.got_reported, self.eject_sync, self.eject_img,
+                      self.player.latest_chat_msg, self.player.latest_chat_id]
+
 
             # Add try exception block here
             #s.send(pickle.dumps(ge))
@@ -1497,8 +1812,33 @@ class Game:
     # THIS METHOD UPDATES ALL WE SEE & HEAR ON SCREEN CONTINUOUSLY
 
     def update(self):
+        # Run suspicious behavior tracker
+        self.run_player_tracker()
+
+        # Check transition to meeting
+        if self.emergency and not hasattr(self, '_was_in_emergency'):
+            self._was_in_emergency = True
+            self.meeting_chat_history = []
+            self.chat_input_text = ""
+            self.chat_player_msg_ids = {}
+            self.player.latest_chat_msg = ""
+            self.player.latest_chat_id = 0
+        elif not self.emergency and hasattr(self, '_was_in_emergency'):
+            delattr(self, '_was_in_emergency')
+
+        # Process chat updates
+        for pid, player_obj in list(self.Players.items()):
+            if player_obj.latest_chat_id > self.chat_player_msg_ids.get(pid, 0):
+                self.chat_player_msg_ids[pid] = player_obj.latest_chat_id
+                if player_obj.latest_chat_msg:
+                    self.meeting_chat_history.append((player_obj.player_colour, player_obj.latest_chat_msg))
+                    self.parse_chat_claim(player_obj.player_colour, player_obj.latest_chat_msg)
+                    self.effect_sounds['selected'].play()
+
         # update portion of the game loop
         self.all_sprites.update()
+
+
 
 
         # Update camera in every loop
@@ -2654,10 +2994,26 @@ class Game:
 
 
             if event.type == pg.KEYDOWN:
+                if self.emergency and self.emergency_meeting_index in [1, 2]:
+                    if event.key == pg.K_RETURN:
+                        msg = self.chat_input_text.strip()
+                        if msg:
+                            self.player.latest_chat_msg = msg
+                            self.player.latest_chat_id = pg.time.get_ticks()
+                            self.chat_input_text = ""
+                    elif event.key == pg.K_BACKSPACE:
+                        self.chat_input_text = self.chat_input_text[:-1]
+                    else:
+                        if event.unicode and (event.unicode.isprintable() or event.unicode == ' '):
+                            if len(self.chat_input_text) < 40:
+                                self.chat_input_text += event.unicode
+                    continue
+
                 # Create a toggle key for debugging collision
                 # if key is H and game is not paused
                 if event.key == pg.K_h and not self.paused:
                     self.draw_debug = not self.draw_debug
+
                 # Create a toggle key for night fog switch
                 # if key is ctrl and game is not paused
                 if (event.key == pg.K_LCTRL or event.key == pg.K_RCTRL) and not self.paused and self.emerg_meeting_button_status == 0:

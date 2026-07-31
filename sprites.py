@@ -122,6 +122,9 @@ class Player(pg.sprite.Sprite):
         self.voted = None
         self.got_votes = 0
         self.got_reported = False
+        self.latest_chat_msg = ""
+        self.latest_chat_id = 0
+
         
     # Check which key or combination of keys are being pressed
     # Control player movement speed
